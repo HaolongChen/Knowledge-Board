@@ -1,0 +1,445 @@
+// Prisma Schema for Knowledge-Board v3.0
+// Architecture: Professor + Functional Sub-agents with Memory Agent
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// USER MANAGEMENT
+// ============================================================================
+
+model User {
+  id        String   @id @default(cuid())
+  email     String?  @unique
+  name      String?
+  
+  // Learning profile
+  level     Level    @default(INTERMEDIATE)
+  interests String[]
+  
+  // Tracking
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  // Relations
+  sessions  Session[]
+  feedback  Feedback[]
+  configs   UserConfig[]
+  memories  Memory[]
+  
+  @@index([email])
+}
+
+enum Level {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+}
+
+// ============================================================================
+// SESSION MANAGEMENT (Core Teaching Loop)
+// ============================================================================
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  
+  // Session state
+  status    SessionStatus @default(ACTIVE)
+  currentStage WorkflowStage @default(PROFESSOR_PLANNING)
+  
+  // Learning context
+  topics    String[]  // ['neural-networks', 'backpropagation']
+  concepts  SessionConcept[]
+  
+  // Cost tracking
+  totalCost     Float   @default(0)
+  tokensInput   Int     @default(0)
+  tokensOutput  Int     @default(0)
+  tier1Calls    Int     @default(0)
+  tier2Calls    Int     @default(0)
+  tier3Calls    Int     @default(0)
+  
+  // Metadata
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  lastActiveAt DateTime @default(now())
+  
+  // Relations
+  messages  Message[]
+  pages     Page[]
+  toolInvocations ToolInvocation[] @relation("SessionToolInvocations")
+  memories  Memory[]
+  configs   UserConfig[]
+  learningGoals LearningGoal[]
+  
+  @@index([userId])
+  @@index([status])
+  @@index([lastActiveAt])
+}
+
+enum SessionStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  ARCHIVED
+}
+
+enum WorkflowStage {
+  PROFESSOR_PLANNING   // Professor analyzes question, decides sub-agents
+  RESEARCH             // Research Agent gathering information
+  REASONING            // Reasoning Agent solving/deriving
+  CANVAS               // Canvas Agent creating visualizations
+  MEMORY               // Memory Agent (proactive compression/save)
+  PROFESSOR_SYNTHESIS  // Professor synthesizing sub-agent outputs
+  VERIFICATION         // Optional verification
+  COMPLETE             // Workflow complete
+}
+
+// Track which concepts were covered in a session
+model SessionConcept {
+  id         String   @id @default(cuid())
+  sessionId  String
+  session    Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  conceptId  String
+  concept    Concept  @relation(fields: [conceptId], references: [id])
+  
+  // Learning progress
+  introduced Boolean @default(false)
+  practiced  Boolean @default(false)
+  mastered   Boolean @default(false)
+  
+  createdAt  DateTime @default(now())
+  
+  @@unique([sessionId, conceptId])
+  @@index([sessionId])
+}
+
+// ============================================================================
+// CONVERSATION MANAGEMENT
+// ============================================================================
+
+model Message {
+  id        String   @id @default(cuid())
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // Message content
+  role      MessageRole
+  content   String   @db.Text
+  
+  // Agent metadata (which agent generated this message)
+  agentType AgentType?  // professor, research, reasoning, canvas, memory, verification
+  
+  // Metadata
+  stage     WorkflowStage?
+  model     String?  // Which model generated this (e.g., 'claude-haiku', 'gpt-4o-mini')
+  cost      Float?   // Cost of this specific message
+  verified  Boolean? // Passed verification? (for assistant messages)
+  
+  // Timing
+  createdAt DateTime @default(now())
+  
+  // Relations
+  toolInvocations ToolInvocation[]  // v3.0 tool calling invocations
+  
+  @@index([sessionId])
+  @@index([createdAt])
+  @@index([agentType])
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum AgentType {
+  PROFESSOR       // Main orchestrator
+  RESEARCH        // Research Agent (GPT-4o-mini)
+  REASONING       // Reasoning Agent (Claude Haiku)
+  CANVAS          // Canvas Agent (Claude Haiku)
+  MEMORY          // Memory Agent (GPT-4o-mini) - NEW in v3.0
+  VERIFICATION    // Verification Agent (GPT-4o-mini)
+}
+
+// ============================================================================
+// VISUALIZATION MANAGEMENT (Canvas Pages)
+// ============================================================================
+
+model Page {
+  id        String   @id @default(cuid())
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // Page metadata
+  title     String
+  type      PageType @default(VISUALIZATION)
+  order     Int      @default(0)
+  
+  // Learning context
+  conceptId String?
+  concept   Concept? @relation(fields: [conceptId], references: [id])
+  difficulty Int     @default(3)  // 1-5 scale
+  prerequisites String[]
+  
+  // Metadata
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  // Relations
+  toolInvocations ToolInvocation[]  // v3.0 tool invocations
+  
+  @@index([sessionId])
+  @@index([conceptId])
+}
+
+enum PageType {
+  VISUALIZATION
+  EXPLANATION
+  EXERCISE
+  INTERACTIVE
+}
+
+// ============================================================================
+// TOOL INVOCATION MANAGEMENT (v3.0)
+// ============================================================================
+
+model ToolInvocation {
+  id        String     @id @default(cuid())
+  pageId    String
+  page      Page       @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  
+  messageId String?
+  message   Message?   @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  
+  // Tool details
+  toolId    String     // 'render_latex', 'render_diagram', 'plot_math', 'save_memory', etc.
+  toolName  String     // Human-readable name
+  arguments Json       // Tool arguments (e.g., {equation: "E=mc^2", displayMode: true})
+  
+  // Execution result
+  executed  Boolean    @default(false)
+  result    Json?      // Tool execution output
+  error     String?    // Error message if execution failed
+  
+  // Metadata
+  agentId   String?    // Which agent invoked this tool (canvas, memory, etc.)
+  order     Int        @default(0)
+  createdAt DateTime   @default(now())
+  
+  sessionId String?
+  session   Session?   @relation("SessionToolInvocations", fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  @@index([pageId])
+  @@index([messageId])
+  @@index([toolId])
+  @@index([sessionId])
+  @@index([agentId])
+}
+
+// ============================================================================
+// MEMORY AGENT (v3.0 - Proactive Context Management)
+// ============================================================================
+
+model Memory {
+  id        String   @id @default(cuid())
+  
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  
+  // Memory content
+  concept   String   // Main concept/topic (e.g., "gradient descent")
+  summary   String   @db.Text  // Condensed summary of what was learned
+  details   Json?    // Structured data (equations, code, etc.)
+  
+  // Categorization
+  tags      String[]  // ['optimization', 'machine-learning']
+  category  String?   // 'concept', 'preference', 'fact'
+  
+  // Usage tracking
+  accessCount Int    @default(0)
+  lastAccessed DateTime?
+  
+  // Metadata
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@index([sessionId])
+  @@index([userId])
+  @@index([concept])
+  @@index([category])
+}
+
+model UserConfig {
+  id        String   @id @default(cuid())
+  
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  
+  // Configuration key-value
+  key       String   // 'gradient_notation', 'preferred_language', etc.
+  value     String   // 'nabla', 'python', etc.
+  
+  // Metadata
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@unique([sessionId, key])
+  @@index([sessionId])
+  @@index([userId])
+}
+
+model LearningGoal {
+  id          String   @id @default(cuid())
+  
+  sessionId   String
+  session     Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // Goal details
+  description String   @db.Text
+  dueDate     DateTime?
+  status      GoalStatus @default(PENDING)
+  
+  // Metadata
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  completedAt DateTime?
+  
+  @@index([sessionId])
+  @@index([status])
+}
+
+enum GoalStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+// ============================================================================
+// KNOWLEDGE BASE (Concepts & Prerequisites)
+// ============================================================================
+
+model Concept {
+  id           String   @id @default(cuid())
+  
+  // Concept metadata
+  name         String   @unique  // 'backpropagation'
+  displayName  String   // 'Backpropagation Algorithm'
+  description  String   @db.Text
+  category     String   // 'neural-networks', 'optimization'
+  
+  // Difficulty
+  level        Level    @default(INTERMEDIATE)
+  estimatedTime Int     // Minutes to learn
+  
+  // Prerequisites
+  prerequisites PrerequisiteRelation[] @relation("ConceptPrerequisites")
+  dependents    PrerequisiteRelation[] @relation("ConceptDependents")
+  
+  // Relations
+  pages        Page[]
+  sessions     SessionConcept[]
+  
+  // Metadata
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  
+  @@index([category])
+  @@index([level])
+}
+
+// Many-to-many for concept prerequisites
+model PrerequisiteRelation {
+  id String @id @default(cuid())
+  
+  conceptId      String
+  concept        Concept @relation("ConceptPrerequisites", fields: [conceptId], references: [id], onDelete: Cascade)
+  
+  prerequisiteId String
+  prerequisite   Concept @relation("ConceptDependents", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+  
+  required       Boolean @default(true)  // Required vs. recommended
+  
+  @@unique([conceptId, prerequisiteId])
+  @@index([conceptId])
+  @@index([prerequisiteId])
+}
+
+// ============================================================================
+// FEEDBACK & QUALITY TRACKING
+// ============================================================================
+
+model Feedback {
+  id        String   @id @default(cuid())
+  
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  
+  sessionId String?
+  
+  // Feedback data
+  rating    Int      // 1-5 stars
+  helpful   Boolean?
+  comment   String?  @db.Text
+  
+  // What was being rated
+  messageId String?
+  pageId    String?
+  
+  createdAt DateTime @default(now())
+  
+  @@index([userId])
+  @@index([sessionId])
+  @@index([rating])
+}
+
+// ============================================================================
+// COST & USAGE TRACKING
+// ============================================================================
+
+model UsageLog {
+  id        String   @id @default(cuid())
+  
+  sessionId String?
+  userId    String?
+  
+  // Model usage
+  model     String   // 'claude-3-5-haiku-20241022', 'gpt-4o-mini'
+  agentId   String?  // 'professor', 'research', 'reasoning', 'canvas', 'memory', 'verification'
+  tier      Int      // 1, 2, or 3
+  
+  // Token usage
+  tokensInput  Int
+  tokensOutput Int
+  cost         Float
+  
+  // Context
+  stage     WorkflowStage?
+  taskType  String?  // 'orchestration', 'research', 'reasoning', 'visualization', 'memory', 'verification'
+  
+  // Timing
+  latencyMs Int?
+  createdAt DateTime @default(now())
+  
+  @@index([sessionId])
+  @@index([userId])
+  @@index([model])
+  @@index([agentId])
+  @@index([createdAt])
+}
